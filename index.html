@@ -1,0 +1,223 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+  <title>Eye Blink Detector</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: Arial, sans-serif;
+      background: #1a1a2e;
+      color: #eee;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      padding: 20px;
+      min-height: 100vh;
+    }
+    h1 { font-size: 24px; margin-bottom: 6px; color: #00e5ff; }
+    p.sub { font-size: 13px; color: #aaa; margin-bottom: 16px; }
+    .stats { display: flex; gap: 12px; margin-bottom: 16px; flex-wrap: wrap; justify-content: center; }
+    .stat-card { background: #16213e; border: 1px solid #0f3460; border-radius: 10px; padding: 10px 20px; text-align: center; min-width: 110px; }
+    .stat-card .label { font-size: 11px; color: #aaa; margin-bottom: 4px; }
+    .stat-card .value { font-size: 28px; font-weight: bold; color: #00e5ff; }
+    .video-wrapper { position: relative; border-radius: 12px; overflow: hidden; border: 3px solid #0f3460; transition: border-color 0.3s; }
+    .video-wrapper.warning { border-color: #ffaa00; }
+    .video-wrapper.danger  { border-color: #ff3333; }
+    video, canvas { display: block; width: 480px; height: 360px; }
+    canvas { position: absolute; top: 0; left: 0; }
+    #alertBanner { position: absolute; bottom: 0; left: 0; right: 0; padding: 10px; text-align: center; font-weight: bold; font-size: 16px; display: none; }
+    #alertBanner.warning { background: rgba(255,170,0,0.85); color: #000; display: block; }
+    #alertBanner.danger  { background: rgba(255,51,51,0.9);  color: #fff; display: block; }
+    #blinkFlash { position: absolute; top: 10px; right: 10px; background: #00e5ff; color: #000; font-size: 12px; font-weight: bold; padding: 4px 10px; border-radius: 20px; display: none; }
+    .status { margin-top: 10px; font-size: 13px; color: #aaa; text-align: center; }
+    .status span { color: #00e5ff; }
+    .buttons { display: flex; gap: 12px; margin-top: 14px; }
+    button { padding: 10px 22px; border-radius: 8px; border: none; font-size: 14px; cursor: pointer; font-weight: bold; }
+    #startBtn { background: #00e5ff; color: #000; }
+    #resetBtn  { background: #0f3460; color: #eee; }
+    #saveBtn   { background: #0f3460; color: #eee; }
+  </style>
+</head>
+<body>
+
+<h1>👁️ Eye Blink Detector</h1>
+<p class="sub">Counts blinks + triggers alarm if eyes stay closed too long</p>
+
+<div class="stats">
+  <div class="stat-card"><div class="label">Total Blinks</div><div class="value" id="blinkCount">0</div></div>
+  <div class="stat-card"><div class="label">Blinks / Min</div><div class="value" id="blinkRate">0</div></div>
+  <div class="stat-card"><div class="label">Eyes Closed (s)</div><div class="value" id="closedTime">0.0</div></div>
+  <div class="stat-card"><div class="label">Alerts</div><div class="value" id="alertCount">0</div></div>
+  <div class="stat-card"><div class="label">Time (s)</div><div class="value" id="timeCount">0</div></div>
+</div>
+
+<div class="video-wrapper" id="videoWrapper">
+  <video id="video" autoplay playsinline muted></video>
+  <canvas id="canvas"></canvas>
+  <div id="alertBanner"></div>
+  <div id="blinkFlash">BLINK!</div>
+</div>
+
+<div class="status" id="status">Click <span>Start Camera</span> to begin</div>
+
+<div class="buttons">
+  <button id="startBtn" onclick="startCamera()">▶ Start Camera</button>
+  <button id="resetBtn" onclick="resetCount()">↺ Reset</button>
+  <button id="saveBtn" onclick="saveCSV()">⬇ Save CSV</button>
+</div>
+
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/face_mesh/face_mesh.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js"></script>
+<script>
+  const video  = document.getElementById('video');
+  const canvas = document.getElementById('canvas');
+  const ctx    = canvas.getContext('2d');
+  canvas.width = 480; canvas.height = 360;
+
+  let blinkCount = 0, frameCounter = 0, elapsedSeconds = 0;
+  let startTime = null, cameraStarted = false, blinkLog = [];
+  let alertCount = 0, eyesClosedStart = null, eyesClosedSec = 0;
+  let alarmPlaying = false, alarmInterval = null;
+
+  const EAR_THRESHOLD = 0.22, CONSEC_FRAMES = 2;
+  const WARN_SECONDS = 2.0, ALARM_SECONDS = 3.0;
+
+  const audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+
+  function playBeep() {
+    const osc = audioCtx.createOscillator();
+    const gain = audioCtx.createGain();
+    osc.connect(gain); gain.connect(audioCtx.destination);
+    osc.type = 'square'; osc.frequency.value = 880;
+    gain.gain.setValueAtTime(0.6, audioCtx.currentTime);
+    gain.gain.exponentialRampToValueAtTime(0.001, audioCtx.currentTime + 0.3);
+    osc.start(); osc.stop(audioCtx.currentTime + 0.3);
+  }
+
+  function startAlarm() {
+    if (alarmPlaying) return;
+    alarmPlaying = true; playBeep();
+    alarmInterval = setInterval(playBeep, 500);
+  }
+
+  function stopAlarm() {
+    alarmPlaying = false;
+    clearInterval(alarmInterval);
+  }
+
+  const LEFT_EYE  = [362, 385, 387, 263, 373, 380];
+  const RIGHT_EYE = [33,  160, 158, 133, 153, 144];
+
+  function euclidean(a, b) { return Math.sqrt((a.x-b.x)**2 + (a.y-b.y)**2); }
+
+  function eyeAspectRatio(landmarks, indices) {
+    const pts = indices.map(i => landmarks[i]);
+    return (euclidean(pts[1],pts[5]) + euclidean(pts[2],pts[4])) / (2.0 * euclidean(pts[0],pts[3]));
+  }
+
+  function drawEyeContour(landmarks, indices, color) {
+    ctx.beginPath(); ctx.strokeStyle = color; ctx.lineWidth = 1.5;
+    indices.forEach((idx, i) => {
+      const p = landmarks[idx];
+      if (i === 0) ctx.moveTo(p.x*canvas.width, p.y*canvas.height);
+      else ctx.lineTo(p.x*canvas.width, p.y*canvas.height);
+    });
+    ctx.closePath(); ctx.stroke();
+  }
+
+  const faceMesh = new FaceMesh({ locateFile: f => `https://cdn.jsdelivr.net/npm/@mediapipe/face_mesh/${f}` });
+  faceMesh.setOptions({ maxNumFaces: 1, refineLandmarks: true, minDetectionConfidence: 0.5, minTrackingConfidence: 0.5 });
+
+  faceMesh.onResults(results => {
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    if (!results.multiFaceLandmarks || !results.multiFaceLandmarks.length) {
+      document.getElementById('status').innerHTML = '<span style="color:#ff6b6b">No face detected</span>';
+      return;
+    }
+    const landmarks = results.multiFaceLandmarks[0];
+    const ear = (eyeAspectRatio(landmarks, LEFT_EYE) + eyeAspectRatio(landmarks, RIGHT_EYE)) / 2.0;
+    const wrapper = document.getElementById('videoWrapper');
+    const banner  = document.getElementById('alertBanner');
+
+    if (ear < EAR_THRESHOLD) {
+      frameCounter++;
+      if (!eyesClosedStart) eyesClosedStart = Date.now();
+      eyesClosedSec = (Date.now() - eyesClosedStart) / 1000;
+      document.getElementById('closedTime').textContent = eyesClosedSec.toFixed(1);
+      drawEyeContour(landmarks, LEFT_EYE,  '#ff3333');
+      drawEyeContour(landmarks, RIGHT_EYE, '#ff3333');
+
+      if (eyesClosedSec >= ALARM_SECONDS) {
+        wrapper.className = 'video-wrapper danger';
+        banner.className = 'danger';
+        banner.textContent = '🚨 WAKE UP! Eyes closed too long!';
+        startAlarm();
+        alertCount++;
+        document.getElementById('alertCount').textContent = alertCount;
+        blinkLog.push({ type: 'ALARM', time_sec: elapsedSeconds, closed_sec: eyesClosedSec.toFixed(1) });
+      } else if (eyesClosedSec >= WARN_SECONDS) {
+        wrapper.className = 'video-wrapper warning';
+        banner.className = 'warning';
+        banner.textContent = '⚠️ Drowsiness detected! Stay alert!';
+        stopAlarm();
+      }
+    } else {
+      if (frameCounter >= CONSEC_FRAMES) {
+        blinkCount++;
+        document.getElementById('blinkCount').textContent = blinkCount;
+        if (elapsedSeconds > 0) document.getElementById('blinkRate').textContent = Math.round((blinkCount/elapsedSeconds)*60);
+        blinkLog.push({ type: 'blink', time_sec: elapsedSeconds, closed_sec: eyesClosedSec.toFixed(1) });
+        const flash = document.getElementById('blinkFlash');
+        flash.style.display = 'block';
+        setTimeout(() => { flash.style.display = 'none'; }, 400);
+      }
+      frameCounter = 0; eyesClosedStart = null; eyesClosedSec = 0;
+      document.getElementById('closedTime').textContent = '0.0';
+      wrapper.className = 'video-wrapper';
+      banner.className = ''; banner.textContent = '';
+      stopAlarm();
+      drawEyeContour(landmarks, LEFT_EYE,  '#00e5ff');
+      drawEyeContour(landmarks, RIGHT_EYE, '#00e5ff');
+    }
+    document.getElementById('status').innerHTML = `Face detected &nbsp;|&nbsp; EAR: <span>${ear.toFixed(3)}</span>`;
+  });
+
+  async function startCamera() {
+    if (cameraStarted) return;
+    cameraStarted = true; audioCtx.resume();
+    document.getElementById('startBtn').textContent = '📷 Camera On';
+    document.getElementById('startBtn').style.background = '#00c48c';
+    const stream = await navigator.mediaDevices.getUserMedia({ video: true });
+    video.srcObject = stream;
+    startTime = Date.now();
+    setInterval(() => {
+      elapsedSeconds = Math.floor((Date.now()-startTime)/1000);
+      document.getElementById('timeCount').textContent = elapsedSeconds;
+    }, 1000);
+    const camera = new Camera(video, { onFrame: async () => { await faceMesh.send({ image: video }); }, width: 480, height: 360 });
+    camera.start();
+  }
+
+  function resetCount() {
+    blinkCount = alertCount = frameCounter = elapsedSeconds = 0;
+    eyesClosedSec = 0; eyesClosedStart = null; blinkLog = [];
+    startTime = Date.now(); stopAlarm();
+    ['blinkCount','blinkRate','alertCount','timeCount'].forEach(id => document.getElementById(id).textContent = '0');
+    document.getElementById('closedTime').textContent = '0.0';
+    document.getElementById('videoWrapper').className = 'video-wrapper';
+    document.getElementById('alertBanner').className = '';
+  }
+
+  function saveCSV() {
+    let csv = 'Type,Time_sec,Eyes_Closed_sec\n';
+    blinkLog.forEach(r => { csv += `${r.type},${r.time_sec},${r.closed_sec}\n`; });
+    csv += `\nTotal Blinks,${blinkCount}\nTotal Alarms,${alertCount}\n`;
+    const blob = new Blob([csv], { type: 'text/csv' });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob); a.download = 'data.csv'; a.click();
+  }
+</script>
+</body>
+</html>
